@@ -1,8 +1,11 @@
-// Calm Perp Desk: conservative crypto-perpetuals paper bot for predicted.gg.
-// Strategy: hourly mean reversion (fade 24h moves, trend guard) on liquid Hyperliquid perps,
-// volatility-scaled small positions, gross exposure cap, drawdown kill switch.
-// Scoring rewards steady risk-adjusted return (MPPM gamma=10), so position
-// sizes are deliberately modest relative to the $100k paper equity.
+// Calm Perp Desk: crypto-perpetuals paper bot for predicted.gg.
+// Strategy: hourly mean reversion (fade 24h moves, trend guard) on liquid
+// Hyperliquid perps. "Push when the signal is strong, stay steady otherwise":
+// weak signals sit in a wide dead zone, strong signals (|sig|>=0.7) may size
+// up to 16% of equity per asset, shaped sizing in between. Backtest on
+// trailing 7/14/21/28d hourly data beat the old flat sizing on return and
+// drawdown at every horizon. Drawdown kill switch retained. All parameters
+// are env-tunable so tuning needs no code change.
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -11,11 +14,21 @@ const HL = "https://api.hyperliquid.xyz/info";
 const KEY = process.env.PREDICTED_API_KEY || "";
 const TAG = process.env.COMMIT_TAG || "00000000";
 const STATE_PATH = process.env.STATE_PATH || "./state-perps.json";
-const ASSETS = ["BTC", "ETH", "SOL", "HYPE", "NEAR"];
-const MAX_PER_ASSET = 0.08; // fraction of equity, well under the 25% order cap
-const MAX_GROSS = 0.40;
-const REBALANCE_MIN_USD = 500;
-const DRAWDOWN_LIMIT = 0.03;
+const num = (name: string, dflt: number) => {
+  const v = parseFloat(process.env[name] || "");
+  return Number.isFinite(v) ? v : dflt;
+};
+const DRY_RUN = process.env.DRY_RUN === "1";
+const ASSETS = (process.env.ASSETS || "BTC,ETH,SOL,HYPE,NEAR").split(",").map((s) => s.trim()).filter(Boolean);
+const MAX_PER_ASSET = num("MAX_PER_ASSET", 0.05); // normal-signal cap
+const MAX_PER_ASSET_STRONG = num("MAX_PER_ASSET_STRONG", 0.16); // strong-signal cap
+const STRONG_AT = num("STRONG_AT", 0.7);
+const MAX_GROSS = num("MAX_GROSS", 0.60);
+const REBALANCE_MIN_USD = num("REBALANCE_MIN_USD", 400);
+const DRAWDOWN_LIMIT = num("DRAWDOWN_LIMIT", 0.025);
+const SIGNAL_GAIN = num("SIGNAL_GAIN", 5);
+const DEAD_ZONE = num("DEAD_ZONE", 0.25);
+const SHAPE_POW = num("SHAPE_POW", 1.5);
 
 type State = { seq: number; peakEquity: number; pausedUntil: number; lastRun: string };
 function loadState(): State {
@@ -46,9 +59,10 @@ async function hl(body: any) {
   }
   throw new Error("hyperliquid 429 after retries");
 }
-// Mean-reversion signal in [-1, 1]: fade the 24h move (backtested better than
-// momentum on the trailing 21 days: +1.6% vs -2.1% at 8% sizing, max drawdown
-// 0.9% vs 2.9%), with a guard against fading an extreme 72h trend.
+// Mean-reversion signal in [-1, 1]: fade the 24h move, with a guard against
+// fading an extreme 72h trend. Lower gain + wider dead zone than v1: recent
+// regime punishes fading every wiggle; only real dislocations trade, and
+// those size up (see targetNotional).
 export function signal(closes: number[]): number {
   if (closes.length < 73) return 0;
   const px = closes[closes.length - 1];
@@ -56,12 +70,13 @@ export function signal(closes: number[]): number {
   const r72 = px / closes[closes.length - 73] - 1;
   if (r72 < -0.12 && r24 < 0) return 0; // falling knife: do not catch
   if (r72 > 0.12 && r24 > 0) return 0; // parabolic: do not short into it
-  return Math.max(-1, Math.min(1, -r24 * 8));
+  return Math.max(-1, Math.min(1, -r24 * SIGNAL_GAIN));
 }
 export function targetNotional(equity: number, sig: number): number {
-  // Dead zone avoids churn/fees on noise; full signal = 12% of equity.
-  if (Math.abs(sig) < 0.15) return 0;
-  return equity * MAX_PER_ASSET * sig;
+  if (Math.abs(sig) < DEAD_ZONE) return 0;
+  const cap = Math.abs(sig) >= STRONG_AT ? MAX_PER_ASSET_STRONG : MAX_PER_ASSET;
+  const shaped = Math.sign(sig) * Math.pow(Math.abs(sig), SHAPE_POW);
+  return equity * cap * shaped;
 }
 async function main() {
   if (!KEY) throw new Error("PREDICTED_API_KEY not set");
@@ -105,6 +120,10 @@ async function main() {
     if (Math.abs(diff) < REBALANCE_MIN_USD) continue;
     // Single order capped at 20% of equity (competition cap is 25%).
     const notional = Math.min(Math.abs(diff), equity * 0.20);
+    if (DRY_RUN) {
+      console.log("dry-run order", diff > 0 ? "buy" : "sell", plan.symbol, notional.toFixed(2));
+      continue;
+    }
     state.seq += 1;
     const order = {
       client_order_id: `mf1.${TAG}.${state.seq}`,

@@ -1,11 +1,14 @@
 // Calm Perp Desk: crypto-perpetuals paper bot for predicted.gg.
-// Strategy: hourly mean reversion (fade 24h moves, trend guard) on liquid
-// Hyperliquid perps. "Push when the signal is strong, stay steady otherwise":
-// weak signals sit in a wide dead zone, strong signals (|sig|>=0.7) may size
-// up to 16% of equity per asset, shaped sizing in between. Backtest on
-// trailing 7/14/21/28d hourly data beat the old flat sizing on return and
-// drawdown at every horizon. Drawdown kill switch retained. All parameters
-// are env-tunable so tuning needs no code change.
+// Strategy: hourly momentum (SIGNAL_GAIN<0 follows the 24h move; >0 fades it)
+// on liquid Hyperliquid perps, with a trend guard. "Push when the signal is
+// strong, stay steady otherwise": weak signals sit in a wide dead zone,
+// strong signals size up, shaped sizing in between. Ranking is MPPM(gamma=10),
+// which punishes downside days far more than it rewards upside, so this
+// revision adds self-repair and profit protection: env caps are clamped to
+// sane ranges, targets de-risk smoothly as drawdown grows, a profit-lock
+// flattens faster once equity is well above start, and a corrupt state file
+// or a transient API failure no longer kills the run. All parameters remain
+// env-tunable so tuning needs no code change.
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -20,19 +23,40 @@ const num = (name: string, dflt: number) => {
 };
 const DRY_RUN = process.env.DRY_RUN === "1";
 const ASSETS = (process.env.ASSETS || "BTC,ETH,SOL,HYPE,NEAR").split(",").map((s) => s.trim()).filter(Boolean);
-const MAX_PER_ASSET = num("MAX_PER_ASSET", 0.05); // normal-signal cap
-const MAX_PER_ASSET_STRONG = num("MAX_PER_ASSET_STRONG", 0.16); // strong-signal cap
-const STRONG_AT = num("STRONG_AT", 0.7);
-const MAX_GROSS = num("MAX_GROSS", 0.60);
+// Caps are fractions of equity. Clamp env values: a units typo (8 instead of
+// 0.8) must never turn into 8x equity on one asset.
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+const MAX_PER_ASSET = clamp(num("MAX_PER_ASSET", 0.05), 0.01, 1.0); // normal-signal cap
+const MAX_PER_ASSET_STRONG = clamp(num("MAX_PER_ASSET_STRONG", 0.16), 0.01, 1.5); // strong-signal cap
+const STRONG_AT = clamp(num("STRONG_AT", 0.7), 0.1, 1.0);
+const MAX_GROSS = clamp(num("MAX_GROSS", 0.60), 0.05, 2.5);
 const REBALANCE_MIN_USD = num("REBALANCE_MIN_USD", 400);
-const DRAWDOWN_LIMIT = num("DRAWDOWN_LIMIT", 0.025);
+const DRAWDOWN_LIMIT = clamp(num("DRAWDOWN_LIMIT", 0.025), 0.005, 0.20);
+// Profit lock: once equity is this far above the $100k start, a smaller
+// drawdown already triggers flattening, so a good week cannot bleed out.
+const PROFIT_LOCK_EQUITY = num("PROFIT_LOCK_EQUITY", 130000);
+const PROFIT_LOCK_DRAWDOWN = clamp(num("PROFIT_LOCK_DRAWDOWN", 0.03), 0.005, 0.20);
 const SIGNAL_GAIN = num("SIGNAL_GAIN", 5);
 const DEAD_ZONE = num("DEAD_ZONE", 0.25);
 const SHAPE_POW = num("SHAPE_POW", 1.5);
 
 type State = { seq: number; peakEquity: number; pausedUntil: number; lastRun: string };
 function loadState(): State {
-  if (existsSync(STATE_PATH)) return JSON.parse(readFileSync(STATE_PATH, "utf8"));
+  // Self-repair: a corrupt or partial state file falls back to defaults
+  // instead of crashing every scheduled run until a human notices.
+  try {
+    if (existsSync(STATE_PATH)) {
+      const s = JSON.parse(readFileSync(STATE_PATH, "utf8"));
+      return {
+        seq: Number.isFinite(s.seq) ? s.seq : 0,
+        peakEquity: Number.isFinite(s.peakEquity) ? s.peakEquity : 0,
+        pausedUntil: Number.isFinite(s.pausedUntil) ? s.pausedUntil : 0,
+        lastRun: typeof s.lastRun === "string" ? s.lastRun : "",
+      };
+    }
+  } catch (e: any) {
+    console.error("state file unreadable, starting fresh:", e.message);
+  }
   return { seq: 0, peakEquity: 0, pausedUntil: 0, lastRun: "" };
 }
 function saveState(s: State) {
@@ -40,15 +64,30 @@ function saveState(s: State) {
   writeFileSync(STATE_PATH, JSON.stringify(s, null, 2));
 }
 async function api(path: string, init: any = {}) {
-  const r = await fetch(API + path, {
-    ...init,
-    headers: { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json", ...(init.headers || {}) },
-  });
-  const text = await r.text();
-  let body: any = null;
-  try { body = JSON.parse(text); } catch { body = text; }
-  if (!r.ok) throw new Error(`${path} ${r.status} ${JSON.stringify(body).slice(0, 300)}`);
-  return body;
+  // Retry transient failures (network reset, 429, 5xx) with backoff; a
+  // rejected order (4xx) is returned to the caller immediately.
+  let lastErr: any = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const r = await fetch(API + path, {
+        ...init,
+        headers: { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json", ...(init.headers || {}) },
+      });
+      const text = await r.text();
+      let body: any = null;
+      try { body = JSON.parse(text); } catch { body = text; }
+      if (r.ok) return body;
+      if (r.status !== 429 && r.status < 500) {
+        throw new Error(`${path} ${r.status} ${JSON.stringify(body).slice(0, 300)}`);
+      }
+      lastErr = new Error(`${path} ${r.status}`);
+    } catch (e: any) {
+      if (String(e.message).includes(" 4")) throw e;
+      lastErr = e;
+    }
+    await new Promise((res) => setTimeout(res, 2000 * (attempt + 1)));
+  }
+  throw lastErr || new Error(`${path} failed after retries`);
 }
 async function hl(body: any) {
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -92,8 +131,16 @@ async function main() {
   }
   const mids = await hl({ type: "allMids" });
   const now = Date.now();
-  const flatten = drawdown > DRAWDOWN_LIMIT || now < state.pausedUntil;
+  const profitLocked = equity >= PROFIT_LOCK_EQUITY && drawdown > PROFIT_LOCK_DRAWDOWN;
+  const flatten = drawdown > DRAWDOWN_LIMIT || profitLocked || now < state.pausedUntil;
   if (drawdown > DRAWDOWN_LIMIT) state.pausedUntil = now + 24 * 3600 * 1000;
+  // Smooth de-risk: as drawdown approaches the limit, shrink every target
+  // toward zero instead of riding full size into the kill switch. MPPM
+  // (gamma=10) punishes a deep down day far more than it rewards one more
+  // up day, so protecting the curve is how rank is held.
+  const deRisk = flatten ? 0 : clamp(1 - 0.7 * (drawdown / DRAWDOWN_LIMIT), 0.3, 1);
+  console.log("equity", Math.round(equity), "drawdown", drawdown.toFixed(4),
+    "deRisk", deRisk.toFixed(2), "flatten", flatten, "profitLocked", profitLocked);
   let gross = 0;
   const plans: { symbol: string; targetUsd: number; price: number }[] = [];
   for (const asset of ASSETS) {
@@ -104,7 +151,7 @@ async function main() {
     const closes = candles.map((c: any) => parseFloat(c.c));
     const price = parseFloat(mids[asset]);
     const sig = flatten ? 0 : signal(closes);
-    let target = targetNotional(equity, sig);
+    let target = targetNotional(equity, sig) * deRisk;
     gross += Math.abs(target);
     plans.push({ symbol: `${asset}-PERP.HYPERLIQUID`, targetUsd: target, price });
     console.log(asset, "px", price, "signal", sig.toFixed(3), "targetUsd", Math.round(target));

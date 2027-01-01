@@ -26,10 +26,15 @@ const ASSETS = (process.env.ASSETS || "BTC,ETH,SOL,HYPE,NEAR").split(",").map((s
 // Caps are fractions of equity. Clamp env values: a units typo (8 instead of
 // 0.8) must never turn into 8x equity on one asset.
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
-const MAX_PER_ASSET = clamp(num("MAX_PER_ASSET", 0.05), 0.01, 1.0); // normal-signal cap
-const MAX_PER_ASSET_STRONG = clamp(num("MAX_PER_ASSET_STRONG", 0.16), 0.01, 1.5); // strong-signal cap
-const STRONG_AT = clamp(num("STRONG_AT", 0.7), 0.1, 1.0);
-const MAX_GROSS = clamp(num("MAX_GROSS", 0.60), 0.05, 2.5);
+// Caps raised for the final stretch: the leaderboard's top entries run
+// 3.5-5x single-asset concentration with daily profit-taking, and a
+// diversified 0.2x book cannot close an MPPM gap in two day-splits.
+// The clamp still bounds env typos, just at competition-realistic levels;
+// drawdown flattening below remains the hard brake.
+const MAX_PER_ASSET = clamp(num("MAX_PER_ASSET", 0.05), 0.01, 3.0); // normal-signal cap
+const MAX_PER_ASSET_STRONG = clamp(num("MAX_PER_ASSET_STRONG", 0.16), 0.01, 4.0); // strong-signal cap
+const STRONG_AT = clamp(num("STRONG_AT", 0.7), 0.05, 1.0);
+const MAX_GROSS = clamp(num("MAX_GROSS", 0.60), 0.05, 5.0);
 const REBALANCE_MIN_USD = num("REBALANCE_MIN_USD", 400);
 const DRAWDOWN_LIMIT = clamp(num("DRAWDOWN_LIMIT", 0.025), 0.005, 0.20);
 // Profit lock: once equity is this far above the $100k start, a smaller

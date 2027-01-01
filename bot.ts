@@ -117,6 +117,37 @@ export function targetNotional(equity: number, sig: number): number {
   const shaped = Math.sign(sig) * Math.pow(Math.abs(sig), SHAPE_POW);
   return equity * cap * shaped;
 }
+// Realized-volatility scale: MPPM(gamma=10) is computed on daily splits, so
+// a position sized for a quiet tape becomes an outsized daily swing when
+// volatility doubles. Scale targets down when the last 24 hourly closes
+// are jumpier than the 72h baseline, never up: calm markets keep the
+// env-tuned size, wild markets trade smaller. Bounded to [0.4, 1] so a
+// single outlier candle cannot zero the book.
+export function volScale(closes: number[]): number {
+  if (closes.length < 73) return 1;
+  const rets: number[] = [];
+  for (let i = 1; i < closes.length; i++) {
+    if (closes[i - 1] > 0 && closes[i] > 0) rets.push(Math.log(closes[i] / closes[i - 1]));
+  }
+  if (rets.length < 72) return 1;
+  const sd = (xs: number[]) => {
+    const m = xs.reduce((a, b) => a + b, 0) / xs.length;
+    return Math.sqrt(xs.reduce((a, b) => a + (b - m) * (b - m), 0) / xs.length);
+  };
+  const recent = sd(rets.slice(-24));
+  const baseline = sd(rets.slice(-72));
+  if (!(baseline > 0) || !(recent > 0)) return 1;
+  return clamp(baseline / recent, 0.4, 1);
+}
+// Stale-data guard: if the newest candle is far behind wall-clock time the
+// feed is lagging or the asset halted; trading on it would size positions
+// from a price the market has already left. Treat the signal as zero.
+export function isStale(candles: any[], nowMs: number, maxAgeMs = 2 * 3600 * 1000): boolean {
+  if (!candles.length) return true;
+  const last = candles[candles.length - 1];
+  const t = Number(last?.t ?? last?.T ?? 0);
+  return !(t > 0) || nowMs - t > maxAgeMs;
+}
 async function main() {
   if (!KEY) throw new Error("PREDICTED_API_KEY not set");
   const state = loadState();
@@ -150,8 +181,9 @@ async function main() {
     });
     const closes = candles.map((c: any) => parseFloat(c.c));
     const price = parseFloat(mids[asset]);
-    const sig = flatten ? 0 : signal(closes);
-    let target = targetNotional(equity, sig) * deRisk;
+    const stale = isStale(candles, now);
+    const sig = flatten || stale ? 0 : signal(closes);
+    let target = targetNotional(equity, sig) * deRisk * volScale(closes);
     gross += Math.abs(target);
     plans.push({ symbol: `${asset}-PERP.HYPERLIQUID`, targetUsd: target, price });
     console.log(asset, "px", price, "signal", sig.toFixed(3), "targetUsd", Math.round(target));
